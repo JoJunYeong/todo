@@ -33,6 +33,8 @@ export function Preferences({
   uid,
   store,
   tasks,
+  loadHistory,
+  loadingHistory,
   calendars,
   onClose,
   notify,
@@ -207,18 +209,22 @@ export function Preferences({
                 <b>{calendars.length}</b>
                 <span>캘린더</span>
               </div>
-              <div>
-                <b>{tasks.filter((t) => !t.deleted).length.toLocaleString()}</b>
-                <span>보관된 항목</span>
-              </div>
-              <div>
-                <b>
-                  {tasks
-                    .filter((t) => t.note && !t.deleted)
-                    .length.toLocaleString()}
-                </b>
-                <span>메모</span>
-              </div>
+              {tasks ? (
+                <>
+                  <div>
+                    <b>{tasks.filter(t => !t.deleted).length.toLocaleString()}</b>
+                    <span>보관된 항목</span>
+                  </div>
+                  <div>
+                    <b>{tasks.filter(t => t.note && !t.deleted).length.toLocaleString()}</b>
+                    <span>메모</span>
+                  </div>
+                </>
+              ) : (
+                <button className="secondary" disabled={loadingHistory} onClick={loadHistory}>
+                  {loadingHistory ? "집계 중…" : "전체 항목·메모 수 확인"}
+                </button>
+              )}
             </div>
             <div className="subtle-info">
               <Info size={15} />

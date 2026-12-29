@@ -30,6 +30,15 @@ export function conflictingTaskFields(base, current, patch) {
   );
 }
 
+// AI notes may have neither a date nor a list. Give them a visible home
+// without changing the stored item or duplicating scheduled entries.
+export function withBacklog(task, calendars) {
+  if (task.date) return task.listId ? { ...task, listId: null } : task;
+  if (task.listId || task.freq || task.recurringTodoId) return task;
+  const first = calendars.find(c => c.id === task.calendarId)?.lists?.[0];
+  return first ? { ...task, listId: first.id } : task;
+}
+
 export function currentTask(tasks, opened) {
   if (!opened) return null;
   const stored = tasks.find((task) => task.id === opened.id);

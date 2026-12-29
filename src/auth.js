@@ -1,13 +1,14 @@
 import { initializeApp } from "firebase/app";
 import {
-  getAuth,
+  initializeAuth,
   onAuthStateChanged,
   signInWithEmailAndPassword,
   createUserWithEmailAndPassword,
   updateProfile,
   signOut,
   browserLocalPersistence,
-  setPersistence,
+  indexedDBLocalPersistence,
+  browserSessionPersistence,
   updatePassword,
   EmailAuthProvider,
   reauthenticateWithCredential,
@@ -21,20 +22,21 @@ export const app = initializeApp(
     ? { ...config, projectId: "demo-daynote-ein6xs" }
     : config,
 );
-export const auth = getAuth(app);
+// Bind the storage listener to the persistence we actually use. Switching
+// from IndexedDB after startup can strand a signed-in peer on the old store.
+export const auth = initializeAuth(app, {
+  persistence: [browserLocalPersistence, indexedDBLocalPersistence, browserSessionPersistence],
+});
 if (import.meta.env.VITE_FIREBASE_EMULATORS === "true")
   connectAuthEmulator(auth, "http://127.0.0.1:19099", {
     disableWarnings: true,
   });
-const persistence = setPersistence(auth, browserLocalPersistence);
 export const watchAuth = (fn) => onAuthStateChanged(auth, fn);
 export async function login(username, password) {
-  await persistence;
   return signInWithEmailAndPassword(auth, authEmail(username), password);
 }
 export async function register(username, password, displayName) {
   if (password.length < 8) throw Error("비밀번호는 8자 이상 입력해 주세요.");
-  await persistence;
   const { user } = await createUserWithEmailAndPassword(
     auth,
     authEmail(username),
@@ -72,6 +74,9 @@ export function authMessage(error) {
       "auth/too-many-requests": "요청이 많습니다. 잠시 후 다시 시도해 주세요.",
       "auth/network-request-failed": "인터넷 연결을 확인해 주세요.",
       "auth/weak-password": "더 긴 비밀번호를 사용해 주세요.",
+      "resource-exhausted": "Firebase 요청 한도에 도달했어요. 반복해서 새로고침하지 말고 잠시 후 저장 상태를 확인해 주세요.",
+      "unavailable": "서버에 연결할 수 없어요. 연결이 돌아오면 저장 상태를 다시 확인해 주세요.",
+      "unauthenticated": "로그인 상태를 확인하고 있어요. 잠시 후 다시 시도해 주세요.",
       "permission-denied":
         "계정 권한을 확인하지 못했어요. 잠시 후 자동으로 다시 연결합니다.",
     }[code] ||

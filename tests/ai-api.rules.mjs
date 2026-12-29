@@ -4,6 +4,7 @@ import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { extendConnection } from "../src/ai-renewal.js";
 import { initializeTestEnvironment } from "@firebase/rules-unit-testing";
 import { initializeApp, deleteApp } from "firebase/app";
 import {
@@ -121,6 +122,13 @@ test(
         async () => {
           const status = await client.status();
           assert.deepEqual(status.scopes, ["read", "write"]);
+          assert.equal(status.expiresSoon, true);
+          await extendConnection(grant, connection);
+          const renewed = await client.status();
+          assert.equal(renewed.expiresSoon, false);
+          assert.ok(renewed.expiresAt > connection.expiresAt);
+          assert.deepEqual(renewed.scopes, status.scopes);
+          await assert.rejects(extendConnection(grant, connection), /연결 상태/);
           assert.equal(status.serverVerified, true);
           const mismatched = new DaynoteClient({
             ...client.config,
@@ -184,11 +192,17 @@ test(
             requestId: "concurrent-create-001",
             text: "Concurrent",
           };
-          const results = await Promise.all([
-            client.createTask(args),
-            client.createTask(args),
-          ]);
-          assert.equal(results[0].task.id, results[1].task.id);
+          const results = await Promise.all(Array.from({length: 5}, () => client.createTask(args)));
+          assert.equal(new Set(results.map(r => r.task.id)).size, 1);
+          assert.equal(results.filter(r => !r.replayed).length, 1);
+          assert.ok(results.every(r => r.serverVerified && r.task.note === args.note));
+          const byTitle = await client.listTasks({exactTitle: args.text, pageSize: 1});
+          assert.equal(byTitle.scanned, 1);
+          assert.deepEqual(byTitle.tasks.map(t => t.id), [results[0].task.id]);
+          const end = await client.listTasks({exactTitle: args.text, pageToken: byTitle.nextPageToken});
+          assert.ok(end.complete && !end.scanned);
+          assert.equal((await client.listTasks({exactTitle: "Concur"})).scanned, 0);
+          await assert.rejects(client.listTasks({exactTitle: "가".repeat(501)}), /1,500/);
           assert.equal(
             (await client.listTasks({ query: "Concurrent" })).tasks.length,
             1,
@@ -247,12 +261,17 @@ test(
             }),
             (e) => ["FAILED_PRECONDITION", "ABORTED"].includes(e.code),
           );
-          const appended = await client.appendNote({
+          const append = {
             requestId: "append-sample-001",
             taskId: saved.id,
             revision: saved.revision,
             note: "시험은 아직 안 함",
-          });
+          };
+          const appends = await Promise.all(Array.from({ length: 5 }, () => client.appendNote(append)));
+          const appended = appends[0];
+          assert.equal(appends.filter(r => !r.replayed).length, 1);
+          assert.equal(new Set(appends.map(r => r.task.revision)).size, 1);
+          assert.equal(appended.task.noteHtml.split(append.note).length, 2);
           assert.ok(appended.task.noteHtml.startsWith(saved.noteHtml + "<hr>"));
           const latest = await getDocFromServer(
             doc(owner.db, "users", uid, "tasks", saved.id),
@@ -358,13 +377,15 @@ test(
             (await client.getTask({ taskId: saved.id })).id,
             saved.id,
           );
-          await denied(
+          await assert.rejects(
             client.createTask({
               ...original,
               requestId: "readonly-create-001",
             }),
+            e => e.code === "PERMISSION_DENIED" && e.message.includes("읽기 전용"),
           );
           await updateDoc(grant, { revoked: true });
+          await assert.rejects(extendConnection(grant, connection), /연결 상태/);
           await denied(client.status());
           await denied(client.listTasks());
           await denied(client.listTasks({ from: original.date }));

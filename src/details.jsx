@@ -382,7 +382,7 @@ export function Details({
         isMD: noteDirty ? false : baseline.current.isMD,
       });
       if (conflictingTaskFields(baseline.current, editableTask(task), patch).length)
-        throw Error("다른 기기에서 같은 내용을 수정했어요. 입력한 내용은 유지됩니다. 최신 내용을 불러온 뒤 다시 확인해 주세요.");
+        throw Error("다른 기기나 AI가 같은 내용을 수정했어요. 입력한 내용은 유지됩니다. 최신 내용을 불러온 뒤 다시 확인해 주세요.");
       const ids = noteImageIds(note);
       const pending = ids
         .map((id) => stagedImages.current.get(id))
@@ -395,7 +395,7 @@ export function Details({
       if (Object.keys(patch).length) {
         if (freq && !task.dtStart) patch.dtStart = date || dateKey();
         patch.updatedAt = Date.now();
-        await store.editTask(uid, task, patch, scope);
+        await store.editTask(uid, task, patch, scope, baseline.current, calendars);
       }
       notify(automatic ? "자동 저장했어요." : "변경사항을 저장했어요.");
       onSaved();
@@ -453,7 +453,7 @@ export function Details({
               <p className="subtle-info" role="status">다른 기기에서 이 항목을 휴지통으로 옮겼어요. 작성 중인 내용은 유지됩니다.</p>
             ) : remoteChanged && dirty && (
               <div className="subtle-info" role="status">
-                <span>다른 기기에서 변경했어요. 작성 중인 내용은 유지됩니다.</span>
+                <span>다른 기기나 AI가 변경했어요. 작성 중인 내용은 유지됩니다.</span>
                 <button type="button" className="text-button" disabled={saving || preparingImages}
                   onClick={() => {
                     if (confirm("작성 중인 내용을 버리고 다른 기기의 최신 내용을 불러올까요?")) refreshDraft();

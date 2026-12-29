@@ -22,6 +22,8 @@ import {
 } from "firebase/firestore";
 import { validateNoteImage, noteImageIds, imageId } from "./image-data.js";
 import { app, auth } from "./auth.js";
+import { createOccurrence, updateUnchangedFields } from "./task-write.js";
+import { taskFeed } from "./task-feed.js";
 import { watchWithSync } from "./cloud-sync.js";
 import { rolloverPatch, ROLLOVER_START } from "./rollover.js";
 import { getSeriesDocuments } from "./series-documents.js";
@@ -116,15 +118,7 @@ export const watchCalendars = (uid, next, error) =>
     error,
   );
 export const watchTasks = (uid, next, error) =>
-  watch(
-    collection(db, "users", uid, "tasks"),
-    (s) =>
-      next(
-        s.docs.map((d) => ({ ...d.data(), id: d.id })),
-        { cached: s.metadata.fromCache, pending: s.metadata.hasPendingWrites },
-      ),
-    error,
-  );
+  taskFeed(db, uid, watch, next, error);
 export const saveCalendar = (uid, calendar) =>
   setDoc(ref(uid, "calendars", calendar.id), calendar);
 export async function saveNoteImage(uid, image) {
@@ -143,7 +137,7 @@ export async function getNoteImage(uid, id) {
 export async function saveTask(uid, task, patch = {}) {
   const value = materialize(task, patch);
   validateTask(value);
-  await setDoc(ref(uid, "tasks", value.id), value);
+  await createOccurrence(ref(uid, "tasks", value.id), value);
   return value;
 }
 export async function addTask(uid, task) {
@@ -218,7 +212,7 @@ export const deleteTask = (uid, task) =>
     : patchTask(uid, task, { deleted: true });
 export const restoreTask = (uid, task) =>
   patchTask(uid, task, { deleted: false, isBaseDeleted: false });
-export async function editTask(uid, task, patch, scope = "single") {
+export async function editTask(uid, task, patch, scope = "single", baseline, calendars) {
   const baseId = task.recurringTodoId || task.id;
   if (task.freq && scope === "series") {
     const linked = await getSeriesDocuments(db, uid, baseId);
@@ -252,7 +246,7 @@ export async function editTask(uid, task, patch, scope = "single") {
   }
   return task.virtual
     ? saveTask(uid, task, patch)
-    : updateDoc(ref(uid, "tasks", task.id), patch);
+    : updateUnchangedFields(ref(uid, "tasks", task.id), baseline, patch, calendars);
 }
 export async function defaultCalendar(uid) {
   const calendar = {
@@ -323,7 +317,7 @@ export async function importBackup(uid, input, onProgress = () => {}) {
   for (let i = 0; i < entries.length; i += batchSize) {
     const batch = writeBatch(db);
     for (const [kind, id, value] of entries.slice(i, i + batchSize))
-      batch.set(ref(uid, kind, id), { ...value, importHash: hash });
+      batch.set(ref(uid, kind, id), { ...(kind === "tasks" ? { date: null } : {}), ...value, importHash: hash });
     await batch.commit();
     const written = Math.min(i + batchSize, entries.length);
     onProgress({ written, total: entries.length, skipped });

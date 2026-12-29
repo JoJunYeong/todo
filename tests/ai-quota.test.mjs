@@ -55,6 +55,25 @@ test("calendar and done filters use one field, and native in-flight cursors rema
   assert.equal(legacy.nextPageToken, "legacy-next");
 });
 
+test("an unfinished calendar search uses done, but resumes a pre-upgrade calendar cursor", async () => {
+  const calls = [];
+  const client = new DaynoteClient(config, { fetch: transport((_url, options) => {
+    const q = JSON.parse(options.body).structuredQuery;
+    calls.push(q);
+    return Response.json(q.startAt ? [] : [{document: document("one", "2026-11-04")}]);
+  }) });
+  const args = {calendarId: "work", done: false, pageSize: 1};
+  const first = await client.listTasks(args);
+  assert.equal(calls[0].where.fieldFilter.field.fieldPath, "done");
+  await client.listTasks({...args, pageToken: first.nextPageToken});
+  assert.deepEqual(calls[1].startAt.values[0], {booleanValue: false});
+  const legacy = JSON.parse(decodeURIComponent(first.nextPageToken.slice(5)));
+  legacy.value = {stringValue: "work"};
+  await client.listTasks({...args, pageToken: "dnq1:" + encodeURIComponent(JSON.stringify(legacy))});
+  assert.equal(calls[2].orderBy[0].field.fieldPath, "calendarId");
+  assert.deepEqual(calls[2].startAt.values[0], {stringValue: "work"});
+});
+
 test("quota errors expose retry time without silently repeating the request", async () => {
   let calls = 0;
   const client = new DaynoteClient(config, { now: () => Date.parse("2026-11-04T05:00:00Z"), fetch: transport(() => {
@@ -73,6 +92,31 @@ const withOutbox = async (t) => {
   return { directory, outbox, advance: (value) => { now = Date.parse(value); } };
 };
 const args = { requestId: "recovery-20261104-test", calendarId: "work", text: "draft", note: "preserve this draft" };
+
+test("the retry worker defers the remaining batch on a rate limit and resumes every draft", async t => {
+  const {directory, outbox, advance} = await withOutbox(t);
+  for (const i of [1,2,3]) await outbox.capture("createTask", {...args,requestId: args.requestId + i}, new DaynoteError("timeout",503,"UNAVAILABLE"));
+  advance("2026-11-04T05:03:00Z");
+  let calls = 0;
+  const limited = new DaynoteClient(config, {now: () => Date.parse("2026-11-04T05:03:00Z"), fetch: transport(() => {
+    calls++;
+    return Response.json({error:{status:"RESOURCE_EXHAUSTED"}}, {status:429, headers: {"Retry-After":"300"}});
+  })});
+  const r = await outbox.retry(limited);
+  assert.equal(calls, 1);
+  assert.equal(r.pending, 3);
+  assert.equal(r.nextRetryAt, "2026-11-04T05:08:00.000Z");
+  const resumed = new Set();
+  advance("2026-11-04T05:09:00Z");
+  const result = await outbox.retry({ createTask: async a => {
+    resumed.add(a.requestId);
+    return {serverVerified:true, task:{id:a.requestId,revision:"latest"}};
+  }});
+  assert.equal(result.saved, 3);
+  assert.equal(resumed.size, 3);
+  for (const filename of await fs.readdir(directory))
+    assert.equal(JSON.parse(await fs.readFile(path.join(directory, filename), "utf8")).args, undefined);
+});
 
 test("failed mutations survive restart privately and only replay once due, preserving exact arguments", async (t) => {
   const { directory, outbox, advance } = await withOutbox(t);

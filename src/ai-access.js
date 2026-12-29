@@ -1,7 +1,6 @@
 import { initializeApp, deleteApp } from "firebase/app";
 import {
-  getAuth,
-  setPersistence,
+  initializeAuth,
   inMemoryPersistence,
   createUserWithEmailAndPassword,
   deleteUser,
@@ -17,6 +16,7 @@ import {
 } from "firebase/firestore";
 import { app, auth } from "./auth.js";
 import { db } from "./store.js";
+import { extendConnection } from "./ai-renewal.js";
 
 function owner(uid) {
   if (!uid || auth.currentUser?.uid !== uid)
@@ -51,12 +51,11 @@ export async function issueAiConnection(
   let agent,
     granted = false;
   try {
-    const secondaryAuth = getAuth(secondary);
+    const secondaryAuth = initializeAuth(secondary, { persistence: inMemoryPersistence });
     if (import.meta.env.VITE_FIREBASE_EMULATORS === "true")
       connectAuthEmulator(secondaryAuth, "http://127.0.0.1:19099", {
         disableWarnings: true,
       });
-    await setPersistence(secondaryAuth, inMemoryPersistence);
     const random = [...crypto.getRandomValues(new Uint8Array(32))]
       .map((x) => x.toString(16).padStart(2, "0"))
       .join("");
@@ -99,6 +98,13 @@ export async function issueAiConnection(
   } finally {
     await deleteApp(secondary);
   }
+}
+export async function renewAiConnection(uid, connection) {
+  owner(uid);
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(connection.id || ""))
+    throw Error("AI 연결을 확인해 주세요.");
+  const ref = doc(db, "users", uid, "aiConnections", connection.id);
+  await extendConnection(ref, connection);
 }
 export async function revokeAiConnection(uid, agentUid) {
   owner(uid);

@@ -82,7 +82,7 @@ import {
 import { useHolidays } from "./use-holidays.js";
 import { useRollover } from "./use-rollover.js";
 import { watchDayChange } from "./day-clock.js";
-import { currentTask } from "./task-sync.js";
+import { currentTask, withBacklog } from "./task-sync.js";
 import {
   readWeekPreview,
   saveWeekPreview,
@@ -494,44 +494,49 @@ function TaskCard({
   );
 }
 function QuickAdd({ label, onAdd }) {
+  const [saving, setSaving] = useState(false);
   const [value, setValue] = useState("");
   return (
     <form
       className="quick-add"
-      onSubmit={(e) => {
+      onSubmit={async (e) => {
         e.preventDefault();
-        if (value.trim()) {
-          onAdd(value.trim());
-          setValue("");
+        if (!value.trim() || saving) return;
+        setSaving(true);
+        try {
+          if (await onAdd(value.trim())) setValue("");
+        } finally {
+          setSaving(false);
         }
       }}
     >
       <Plus size={15} />
       <input
         aria-label={label}
-        placeholder="할 일 추가"
+        placeholder={saving ? "저장 중" : "할 일 추가"}
+        readOnly={saving}
         value={value}
         onChange={(e) => setValue(e.target.value)}
         maxLength={10000}
       />
-      <button aria-label={label + " 저장"} disabled={!value.trim()}>
+      <button aria-label={label + " 저장"} disabled={saving || !value.trim()}>
         <CornerDownLeft size={13} />
       </button>
     </form>
   );
 }
 
-export function Planner({ user, profile, isAdmin, store, notify }) {
+export function Planner({ user, profile, isAdmin, store, notify, profileError }) {
   const [preview] = useState(() => readWeekPreview(previewStorage(), user.uid));
   const [today, setToday] = useState(dateKey);
   const [start, setStart] = useState(monday()),
     [selectedDay, setSelectedDay] = useState(today),
-    [tasks, setTasks] = useState([]),
+    [storedTasks, setTasks] = useState([]),
     [calendars, setCalendars] = useState(preview?.calendars || []),
     [calId, setCalId] = useState(
       profile.settings?.selectedCalendarId || preview?.calendarId || "",
     ),
-    [loaded, setLoaded] = useState(false),
+    [showHistory, setShowHistory] = useState(false),
     [sync, setSync] = useState({ cached: true, pending: false }),
     [view, setView] = useState("week"),
     [search, setSearch] = useState(""),
@@ -542,7 +547,9 @@ export function Planner({ user, profile, isAdmin, store, notify }) {
     [detailSession, setDetailSession] = useState(0),
     [searchTarget, setSearchTarget] = useState(null),
     [online, setOnline] = useState(navigator.onLine),
-    [dataError, setDataError] = useState("");
+    [dataError, setDataError] = useState(""),
+    [calendarError, setCalendarError] = useState("");
+  const syncError = profileError || dataError || calendarError;
   const [hideCompleted, setHideCompleted] = useState(
       !!profile.settings?.hideCompleted,
     ),
@@ -554,6 +561,11 @@ export function Planner({ user, profile, isAdmin, store, notify }) {
     if (calendars.some((calendar) => calendar.id === profile.settings?.selectedCalendarId))
       setCalId(profile.settings.selectedCalendarId);
   }, [profile.settings?.selectedCalendarId, calendars]);
+  const tasks = useMemo(() => storedTasks.map(t => withBacklog(t, calendars)), [storedTasks, calendars]);
+  const feed = useRef(null);
+  const full = showHistory || view === "all" || (view === "search" && !!search.trim());
+  const scope = full ? "all" : start;
+  const loaded = (sync.scope === "all" || sync.scope === scope) && (!sync.cached || tasks.length > 0);
   const sidebarPresent = usePresence(sidebarOpen);
   const holidays = useHolidays(start, online);
   const rolloverError = useRollover({
@@ -561,7 +573,7 @@ export function Planner({ user, profile, isAdmin, store, notify }) {
     store,
     tasks: tasks.filter((task) => task.id !== activeTask?.id),
     today,
-    ready: loaded && !sync.cached && !sync.pending && online,
+    ready: loaded && !syncError && !sync.cached && !sync.pending && online,
     enabled: profile.settings?.autoRollover !== false,
   });
   useEffect(() => {
@@ -642,44 +654,46 @@ export function Planner({ user, profile, isAdmin, store, notify }) {
   }, [sidebarOpen]);
   const error = useCallback(
     (e) => {
-      setDataError(
-        e.code === "permission-denied"
-          ? "접근 권한을 확인할 수 없습니다. 계정 상태를 확인해 주세요."
-          : e.message,
-      );
       notify(authModule?.authMessage(e) || e.message, "error");
     },
     [notify],
   );
   useEffect(() => {
-    const a = store.watchTasks(
-        user.uid,
-        (items, meta) => {
-          startTransition(() => {
-            setTasks(items);
-            setSync(meta);
-            if (!meta.cached) setDataError("");
-            if (!meta.cached || items.length) setLoaded(true);
-          });
-        },
-        error,
-      ),
-      b = store.watchCalendars(
+    const taskFeed = store.watchTasks(user.uid, (items, meta) => {
+      startTransition(() => {
+        setTasks(items);
+        setSync(meta);
+        if (!meta.cached) setDataError("");
+      });
+    }, (e) => {
+      setDataError(authModule?.authMessage(e) || e.message);
+      error(e);
+    });
+    feed.current = taskFeed;
+    const b = store.watchCalendars(
         user.uid,
         (items, meta) => {
           setCalendars(items);
+          if (!meta.cached) setCalendarError("");
           if (!items.length && !meta.cached && !init.current) {
             init.current = true;
             store.defaultCalendar(user.uid).catch(error);
           }
         },
-        error,
+        (e) => {
+          setCalendarError(authModule?.authMessage(e) || e.message);
+          error(e);
+        },
       );
     return () => {
-      a();
+      taskFeed.stop();
+      feed.current = null;
       b();
     };
   }, [user.uid, store, error]);
+  useEffect(() => {
+    feed.current?.select(scope);
+  }, [scope, user.uid, store, error]);
   useEffect(() => {
     if (calendars.length && !calendars.some((c) => c.id === calId))
       setCalId(calendars[0]?.id || "");
@@ -727,7 +741,7 @@ export function Planner({ user, profile, isAdmin, store, notify }) {
     );
   const live = useMemo(() => ownTasks.filter((t) => !t.deleted), [ownTasks]);
   const { results, previews: searchPreviews, pending: searchPending, failure: searchFailure } =
-    useSearch(tasks, search, filter, searchLimit);
+    useSearch(tasks, sync.scope === "all" ? search : "", filter, searchLimit);
   const days = Array.from({ length: 7 }, (_, i) => addDays(start, i)),
     completed = week.filter((t) => t.done).length,
     total = week.length;
@@ -764,7 +778,7 @@ export function Planner({ user, profile, isAdmin, store, notify }) {
     [start, week, calendar, live, hideCompleted],
   );
   useEffect(() => {
-    if (!loaded || !calId || !calendars.length) return;
+    if (!loaded || !calId || !calendars.length || start !== monday(today) || sync.cached) return;
     const timer = setTimeout(() => {
       const openingWeek = monday(today);
       saveWeekPreview(
@@ -779,7 +793,7 @@ export function Planner({ user, profile, isAdmin, store, notify }) {
       );
     }, 200);
     return () => clearTimeout(timer);
-  }, [loaded, user.uid, calId, start, calendars, week, ownTasks, today]);
+  }, [loaded, user.uid, calId, start, calendars, week, ownTasks, today, sync.cached]);
   useEffect(() => {
     if (!loaded) return;
     if (window.requestIdleCallback) {
@@ -793,8 +807,10 @@ export function Planner({ user, profile, isAdmin, store, notify }) {
     try {
       await fn();
       if (message) notify(message);
+      return true;
     } catch (e) {
       error(e);
+      return false;
     }
   };
   const toggle = (t) => run(() => store.toggleTask(user.uid, t));
@@ -857,7 +873,6 @@ export function Planner({ user, profile, isAdmin, store, notify }) {
         listId: targetList,
         order: moveOrder(peers, task.id, beforeId),
       })
-      .then(() => setDataError(""))
       .catch((e) => {
         error(e);
         throw e;
@@ -1078,18 +1093,18 @@ export function Planner({ user, profile, isAdmin, store, notify }) {
                 </span>
               )}
               <div
-                className={"sync-status " + (!online ? "offline" : "")}
+                className={"sync-status " + (!online || syncError ? "offline" : "")}
                 title={
-                  !online
+                  syncError || (!online
                     ? "인터넷이 연결되면 저장 내용을 동기화해요."
                     : sync.pending
                       ? "서버에 변경사항을 저장하고 있어요."
                       : sync.cached
                         ? "저장된 내용을 표시하고 서버와 연결하고 있어요."
-                        : "서버에 저장됐어요."
+                        : "서버에 저장됐어요.")
                 }
               >
-                {!online ? (
+                {!online || syncError ? (
                   <CloudOff size={15} />
                 ) : sync.pending ? (
                   <Loader2 size={15} className="spin" />
@@ -1097,7 +1112,7 @@ export function Planner({ user, profile, isAdmin, store, notify }) {
                   <Cloud size={15} />
                 )}
                 <span>
-                  {!online
+                  {syncError ? "동기화 확인 필요" : !online
                     ? "오프라인"
                     : !loaded
                       ? "연결 중"
@@ -1227,9 +1242,14 @@ export function Planner({ user, profile, isAdmin, store, notify }) {
                 </button>
               </div>
             </section>
-            {dataError && (
+            {syncError && (
               <div role="alert" className="form-error">
-                {dataError}
+                {syncError}
+              </div>
+            )}
+            {full && sync.scope === "all" && sync.cached && !syncError && (
+              <div role="status" className="subtle-info">
+                기기에 남아 있는 항목만 표시하고 있어요. 연결되면 전체 내역을 확인합니다.
               </div>
             )}
             {rolloverError && (
@@ -1598,7 +1618,9 @@ export function Planner({ user, profile, isAdmin, store, notify }) {
                 uid={user.uid}
                 store={store}
                 calendars={calendars}
-                tasks={tasks}
+                tasks={sync.scope === "all" && !sync.cached && !syncError ? tasks : null}
+                loadHistory={() => setShowHistory(true)}
+                loadingHistory={showHistory}
                 onClose={() => setPanel(null)}
                 notify={notify}
                 onImported={(id) => {
@@ -1851,7 +1873,7 @@ function App() {
   }, [user?.uid, notify]);
   return (
     <>
-      {bootError ? (
+      {bootError && !(user && store && profile?.active && profile.id === user.uid) ? (
         <div className="fatal-error">
           <Brand />
           <h2>연결을 확인해 주세요</h2>
@@ -1886,6 +1908,7 @@ function App() {
           key={user.uid}
           user={user}
           profile={profile}
+          profileError={bootError}
           isAdmin={isAdmin}
           store={store}
           notify={notify}

@@ -66,7 +66,8 @@ const value = {
 const json = (schema) => ({ "application/json": { schema } });
 const response = (schema = { type: "object" }) => ({
   200: { description: "Server result", content: json(schema) },
-  401: { description: "Refresh the delegated Firebase ID token" },
+  401: { description: "Refresh the delegated Firebase ID token once" },
+  429: { description: "Rate or quota limit. Respect Retry-After and retry the same request later." },
   403: { description: "Expired, revoked, disabled, or insufficient access" },
   409: {
     description: "Concurrent change or idempotency conflict; read latest data",
@@ -211,11 +212,62 @@ const schema = {
         responses: response(),
       },
     },
+    [`${root}/users/{ownerUid}:runQuery`]: {
+      post: {
+        operationId: "findDaynoteTasks",
+        description:
+          "Look up an exact title (text), date (YYYY-MM-DD), completion (done) or calendar before considering a full scan. Use one indexed equality filter. For complete paginated results prefer the Daynote client. Creating a task does not require a search.",
+        parameters: [owner],
+        requestBody: {
+          required: true,
+          content: json({
+            type: "object",
+            required: ["structuredQuery"],
+            properties: {
+              structuredQuery: {
+                type: "object",
+                required: ["from", "where", "limit"],
+                properties: {
+                  from: {
+                    type: "array", minItems: 1, maxItems: 1,
+                    items: {
+                      type: "object", required: ["collectionId"],
+                      properties: { collectionId: { type: "string", enum: ["tasks"] } },
+                    },
+                  },
+                  where: {
+                    type: "object", required: ["fieldFilter"],
+                    properties: {
+                      fieldFilter: {
+                        type: "object", required: ["field", "op", "value"],
+                        properties: {
+                          field: {
+                            type: "object", required: ["fieldPath"],
+                            properties: { fieldPath: { type: "string", enum: ["text", "date", "done", "calendarId"] } },
+                          },
+                          op: { type: "string", enum: ["EQUAL"] },
+                          value: { $ref: "#/components/schemas/Value" },
+                        },
+                      },
+                    },
+                  },
+                  limit: { type: "integer", minimum: 1, maximum: 100, default: 25 },
+                },
+              },
+            },
+          }),
+        },
+        responses: response({
+          type: "array",
+          items: { type: "object", properties: { document: { $ref: "#/components/schemas/Document" } } },
+        }),
+      },
+    },
     [`${root}/users/{ownerUid}/tasks`]: {
       get: {
         operationId: "listDaynoteTasks",
         description:
-          "Follow every nextPageToken. Search and filter locally. Missing matches on one page do not imply no matches overall.",
+          "Use only for an explicitly requested full scan. Prefer getDaynoteTask or findDaynoteTasks. Never scan before creating a task. For a full scan follow each nextPageToken.",
         parameters: [
           owner,
           parameter(

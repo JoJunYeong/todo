@@ -3,8 +3,10 @@ import {
   listAiConnections,
   issueAiConnection,
   revokeAiConnection,
+  renewAiConnection,
 } from "./ai-access.js";
 import { AI_PROMPT } from "./ai-prompt.js";
+import { authMessage } from "./auth.js";
 import "./ai.css";
 
 function download(name, value, type = "application/json") {
@@ -39,7 +41,7 @@ export default function AiPanel({ uid, notify, onBusyChange }) {
         if (live) setConnections(v);
       })
       .catch((e) => {
-        if (live) setError(e.message);
+        if (live) setError(authMessage(e));
       });
     return () => {
       live = false;
@@ -52,7 +54,7 @@ export default function AiPanel({ uid, notify, onBusyChange }) {
     try {
       await fn();
     } catch (e) {
-      setError(e.message);
+      setError(authMessage(e));
     } finally {
       setBusy(false);
       onBusyChange(false);
@@ -207,6 +209,20 @@ export default function AiPanel({ uid, notify, onBusyChange }) {
                 · {new Date(c.expiresAt).toLocaleDateString("ko-KR")}까지
               </p>
             </div>
+            {!c.revoked && c.expiresAt > Date.now() && c.expiresAt - Date.now() <= 30 * 86400000 && (
+              <button
+                className="secondary"
+                disabled={busy}
+                aria-label={`${c.name} 연결을 오늘부터 365일간 연장`}
+                onClick={() => run(async () => {
+                  await renewAiConnection(uid, c);
+                  setConnections(await listAiConnections(uid));
+                  notify("기존 권한과 연결 파일을 유지하고 오늘부터 365일로 연장했어요.");
+                })}
+              >
+                오늘부터 365일로 연장
+              </button>
+            )}
             {!c.revoked && (
               <button
                 className="secondary"
