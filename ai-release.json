@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "sourceCommit": "8632966772165bebd5caaaacb1136e7b847dff51",
+  "sourceCommit": "b76e7145a38fce78099a2673a7e4f5c18ba53e21",
   "rulesSha256": "530e3fe6f54524a4488f3c70c00e5987e2a2c6678ec597a6160d8cf75c27e58b",
   "features": [
     "delegated-auth",
@@ -8,7 +8,10 @@
     "stdio-mcp",
     "ai-instructions",
     "indexed-task-queries",
-    "private-failed-save-outbox"
+    "private-failed-save-outbox",
+    "concurrent-refresh",
+    "exact-title-filter",
+    "owner-initiated-renewal"
   ],
-  "clientSha256": "410b9f14fb45ecec1158cc82940cf4d51e113cacb3a97d2b8d815daf792a2b76"
+  "clientSha256": "9014847ff900dbd0ca2de092c74870ed6e271239bc39da160659eda6150062cb"
 }

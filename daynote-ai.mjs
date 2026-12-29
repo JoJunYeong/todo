@@ -17,6 +17,13 @@ export function quotaRetryAt(now = Date.now()) {
   }
   return new Date(high + 5 * 60 * 1000).toISOString();
 }
+function retryTime(response, now, fallback) {
+  const header = response.headers?.get?.("Retry-After");
+  if (!header) return fallback;
+  const time = /^\d+$/.test(header) ? now + Number(header) * 1000 : Date.parse(header);
+  return Number.isFinite(time) && time > now && time <= now + 7 * 86400000
+    ? new Date(time).toISOString() : fallback;
+}
 const fail = (message) => {
   throw new DaynoteError(message);
 };
@@ -175,7 +182,7 @@ function validatePatch(patch) {
 export class DaynoteClient {
   constructor(
     config,
-    { fetch: transport = globalThis.fetch, now = Date.now, onRefresh } = {},
+    { fetch: transport = globalThis.fetch, now = Date.now, onRefresh, beforeRefresh } = {},
   ) {
     if (
       !plain(config) ||
@@ -196,6 +203,7 @@ export class DaynoteClient {
     this.fetch = transport;
     this.now = now;
     this.onRefresh = onRefresh;
+    this.beforeRefresh = beforeRefresh;
     this.origin = config.emulator
       ? "http://127.0.0.1:18871"
       : "https://firestore.googleapis.com";
@@ -214,7 +222,8 @@ export class DaynoteClient {
       this.refreshing = null;
     }
   }
-  async _refresh() {
+  async _refresh(recheck = true) {
+    if (this.beforeRefresh) this.config.refreshToken = await this.beforeRefresh();
     const origin = this.config.emulator
       ? "http://127.0.0.1:19099/securetoken.googleapis.com"
       : "https://securetoken.googleapis.com";
@@ -230,19 +239,33 @@ export class DaynoteClient {
         signal: AbortSignal.timeout(20000),
       },
     );
-    const data = await response.json();
+    if (response.status >= 500 || response.status === 408)
+      throw new DaynoteError("인증 서버에 일시적으로 연결할 수 없어요.", response.status, "UNAVAILABLE");
+    const data = await response.json().catch(() => null);
+    if (response.status === 429 || /^TOO_MANY_ATTEMPTS_TRY_LATER/.test(data?.error?.message)) {
+      const error = new DaynoteError("인증 요청이 많아요. 잠시 후 같은 요청으로 다시 시도해 주세요.", 429, "AUTH_RATE_LIMITED");
+      error.retryAt = retryTime(response, this.now(), new Date(this.now() + 5 * 60_000).toISOString());
+      throw error;
+    }
+    if (!data) throw new DaynoteError("인증 서버 응답을 확인하지 못했어요.", 503, "UNAVAILABLE");
+    // A concurrent process may have replaced a token while the exchange was in flight.
+    if (recheck && !response.ok && this.beforeRefresh &&
+        ["INVALID_REFRESH_TOKEN", "TOKEN_EXPIRED", "INVALID_GRANT"].includes(data.error?.message) &&
+        (await this.beforeRefresh()) !== this.config.refreshToken)
+      return this._refresh(false);
     if (!response.ok || !data.id_token || data.user_id !== this.config.agentUid)
       throw new DaynoteError(
         "AI 연결 인증이 만료됐거나 일치하지 않아요. Daynote 설정에서 새로 연결해 주세요.",
         401,
         "UNAUTHENTICATED",
       );
+    if (data.refresh_token && data.refresh_token !== this.config.refreshToken) {
+      const next = { ...this.config, refreshToken: data.refresh_token };
+      await this.onRefresh?.(next, this.config.refreshToken);
+      this.config.refreshToken = next.refreshToken;
+    }
     this.token = data.id_token;
     this.tokenExpiry = this.now() + Number(data.expires_in || 3600) * 1000;
-    if (data.refresh_token && data.refresh_token !== this.config.refreshToken) {
-      this.config.refreshToken = data.refresh_token;
-      await this.onRefresh?.(this.config);
-    }
     return this.token;
   }
   async _request(
@@ -263,10 +286,12 @@ export class DaynoteClient {
       await this._token(true);
       return this._request(path, { method, body, missing }, false);
     }
-    const data = await response.json();
+    const data = await response.json().catch(() => null);
     if (response.status === 404 && missing) return null;
+    if (!data && response.status !== 429)
+      throw new DaynoteError("서버 응답을 확인하지 못했어요.", response.status, "UNAVAILABLE");
     if (!response.ok) {
-      const code = data.error?.status || "API_ERROR";
+      const code = data?.error?.status || (response.status === 429 ? "RESOURCE_EXHAUSTED" : "API_ERROR");
       const message =
         code === "RESOURCE_EXHAUSTED"
           ? "Firestore 사용 한도에 도달했어요. 반복 조회를 멈추고 한도 초기화 후 같은 요청 ID로 재시도해 주세요."
@@ -276,7 +301,7 @@ export class DaynoteClient {
             ? "다른 변경이 있어 저장하지 않았어요. 최신 내용을 읽고 다시 수정해 주세요."
             : "Daynote API 요청에 실패했어요.";
       const error = new DaynoteError(message, response.status, code);
-      if (code === "RESOURCE_EXHAUSTED") error.retryAt = quotaRetryAt(this.now());
+      if (code === "RESOURCE_EXHAUSTED") error.retryAt = retryTime(response, this.now(), quotaRetryAt(this.now()));
       throw error;
     }
     return data;
@@ -292,8 +317,10 @@ export class DaynoteClient {
   }
   async status() {
     const d = await this._request(this.connectionPath);
+    const details = decodeFields(d.fields);
     return {
-      ...decodeFields(d.fields),
+      ...details,
+      expiresSoon: Number.isFinite(details.expiresAt) && details.expiresAt - this.now() <= 30 * 86400000,
       agentUid: this.config.agentUid,
       ownerUid: this.config.ownerUid,
       serverVerified: true,
@@ -313,6 +340,7 @@ export class DaynoteClient {
     pageSize = 100,
     pageToken,
     query,
+    exactTitle,
     from,
     to,
     calendarId,
@@ -341,18 +369,31 @@ export class DaynoteClient {
       (typeof query !== "string" || query.length > 1000)
     )
       fail("검색어를 확인해 주세요.");
+    if (exactTitle !== undefined && (typeof exactTitle !== "string" || !exactTitle.trim() ||
+        new TextEncoder().encode(exactTitle).length > 1500 || (pageToken && !pageToken.startsWith("dnq1:"))))
+      fail("정확한 제목으로 찾을 때는 1,500바이트 이내의 제목과 해당 검색의 페이지 토큰을 사용해 주세요.");
     // Apply one indexed field on the server; retain other filters locally to avoid
     // requiring new composite indexes or changing existing matching semantics.
-    const field = from || to ? "date" : calendarId ? "calendarId" : done !== undefined ? "done" : null;
+    // A single calendar may span years. Narrow unfinished work first. Keep the
+    // original field for existing cursors so a client upgrade never skips a page.
+    let field = exactTitle ? "text" : from || to ? "date" : calendarId ? "calendarId" : done !== undefined ? "done" : null;
+    if (done === false && field === "calendarId" && (!pageToken || pageToken.startsWith("dnq1:"))) {
+      let legacy = false;
+      if (pageToken) {
+        try { legacy = typeof JSON.parse(decodeURIComponent(pageToken.slice(5))).value?.stringValue === "string"; }
+        catch { fail("검색 페이지 토큰을 확인해 주세요."); }
+      }
+      if (!legacy) field = "done";
+    }
     let d;
     if (field && (!pageToken || pageToken.startsWith("dnq1:"))) {
-      const signature = await hash(stable({ path: this.userPath, query, from, to, calendarId, done, includeDeleted }));
+      const signature = await hash(stable({ path: this.userPath, query, exactTitle, from, to, calendarId, done, includeDeleted }));
       const filters = [];
       const filter = (op, value) => filters.push({ fieldFilter: { field: { fieldPath: field }, op, value: encodeValue(value) } });
       if (field === "date") {
         if (from) filter("GREATER_THAN_OR_EQUAL", from);
         if (to) filter("LESS_THAN_OR_EQUAL", to);
-      } else filter("EQUAL", field === "calendarId" ? calendarId : done);
+      } else filter("EQUAL", field === "text" ? exactTitle : field === "calendarId" ? calendarId : done);
       const structuredQuery = {
         from: [{ collectionId: "tasks" }],
         where: filters.length === 1 ? filters[0] : { compositeFilter: { op: "AND", filters } },
@@ -365,7 +406,7 @@ export class DaynoteClient {
         if (cursor.signature !== signature || !plain(cursor.value) ||
             typeof cursor.name !== "string" || !cursor.name.startsWith(this.userPath + "/tasks/") ||
             !id(cursor.name.slice((this.userPath + "/tasks/").length)) ||
-            (field === "date" ? !date(cursor.value.stringValue) : field === "calendarId" ? !id(cursor.value.stringValue) : typeof cursor.value.booleanValue !== "boolean"))
+            (field === "date" ? !date(cursor.value.stringValue) : field === "text" ? cursor.value.stringValue !== exactTitle : field === "calendarId" ? cursor.value.stringValue !== calendarId : cursor.value.booleanValue !== done))
           fail("검색 조건이 달라졌어요. 첫 페이지부터 다시 조회해 주세요.");
         structuredQuery.startAt = { values: [cursor.value, { referenceValue: cursor.name }], before: false };
       }
@@ -388,6 +429,7 @@ export class DaynoteClient {
         (t) =>
           (includeDeleted || !t.deleted) &&
           (!calendarId || t.calendarId === calendarId) &&
+          (!exactTitle || t.text === exactTitle) &&
           (done === undefined || t.done === done) &&
           (!from || t.date >= from) &&
           (!to || (t.date && t.date <= to)) &&
@@ -421,8 +463,9 @@ export class DaynoteClient {
     const requestKey = await hash(args.requestId),
       contentHash = await hash(stable({ operation, ...args }));
     const receiptPath = this.connectionPath + "/requests/" + requestKey;
-    const existing = await this._request(receiptPath, { missing: true });
-    if (existing) {
+    const replay = async () => {
+      const existing = await this._request(receiptPath, { missing: true });
+      if (!existing) return null;
       const receipt = decodeFields(existing.fields);
       if (receipt.contentHash !== contentHash)
         throw new DaynoteError(
@@ -435,8 +478,20 @@ export class DaynoteClient {
         replayed: true,
         serverVerified: true,
       };
+    };
+    const prior = await replay();
+    if (prior) return prior;
+    let change;
+    try {
+      change = await build(requestKey);
+    } catch (error) {
+      // An append may have read the new revision after a parallel commit.
+      if (error.code === "FAILED_PRECONDITION") {
+        const committed = await replay();
+        if (committed) return committed;
+      }
+      throw error;
     }
-    const change = await build(requestKey);
     const receipt = {
       operation,
       taskId: change.taskId,
@@ -457,22 +512,17 @@ export class DaynoteClient {
         },
       });
     } catch (error) {
-      // A concurrent retry may already have committed the identical operation.
-      if (
-        ["ALREADY_EXISTS", "FAILED_PRECONDITION", "ABORTED"].includes(
-          error.code,
-        )
-      ) {
-        const committed = await this._request(receiptPath, { missing: true });
-        if (
-          committed &&
-          decodeFields(committed.fields).contentHash === contentHash
-        )
-          return {
-            task: await this.getTask({ taskId: receipt.taskId }),
-            replayed: true,
-            serverVerified: true,
-          };
+      // An existing immutable receipt can cause rules to reject a second create.
+      // Only the same content and a fresh server read count as a successful retry.
+      if (["ALREADY_EXISTS", "FAILED_PRECONDITION", "ABORTED", "PERMISSION_DENIED"].includes(error.code)) {
+        const committed = await replay();
+        if (committed) return committed;
+        if (error.code === "PERMISSION_DENIED") {
+          const connection = await this.status();
+          error.message = connection.scopes?.includes("write")
+            ? "쓰기 권한은 유효하지만 저장 조건이 맞지 않아요. 캘린더 ID, 항목 형식과 크기를 확인해 주세요."
+            : "읽기 전용 AI 연결이에요. 쓰기가 허용된 연결이 필요해요.";
+        }
       }
       throw error;
     }
@@ -588,11 +638,12 @@ export const TOOL_DEFINITIONS = [
   ],
   [
     "listTasks",
-    "할 일·메모 검색. nextPageToken이 있으면 마지막 페이지까지 계속 조회",
+    "정확한 제목은 exactTitle, 날짜는 from/to, 미완료는 done=false로 좁혀 조회. 전체 검색에만 모든 페이지가 필요해요. 새 글 저장 전에는 호출하지 마세요.",
     {
       pageSize: { type: "integer", minimum: 1, maximum: 100 },
       pageToken: { type: "string" },
       query: { type: "string" },
+      exactTitle: { type: "string", description: "제목 전체가 정확히 일치하는 항목만 조회. 최대 1,500바이트." },
       from: { type: "string" },
       to: { type: "string" },
       calendarId: { type: "string" },
@@ -754,7 +805,7 @@ export async function mcpMessage(client, message) {
 }
 const mutationOperations = ["createTask", "updateTask", "appendNote"];
 const errorRecovery = (error) => Object.fromEntries(["queued", "pendingFile", "retryAt", "queueError"].filter((key) => key in error).map((key) => [key, error[key]]));
-const retryable = (error) => ["RESOURCE_EXHAUSTED", "UNAVAILABLE", "DEADLINE_EXCEEDED", "INTERNAL", "API_ERROR"].includes(error.code) ||
+const retryable = (error) => ["AUTH_RATE_LIMITED", "RESOURCE_EXHAUSTED", "UNAVAILABLE", "DEADLINE_EXCEEDED", "INTERNAL", "API_ERROR"].includes(error.code) ||
   ["TimeoutError", "AbortError"].includes(error.name) || (error instanceof TypeError && /fetch|network/i.test(error.message));
 
 // Only the Node CLI/MCP installs this hook. No credentials are stored with requests.
@@ -798,6 +849,7 @@ export async function createFileOutbox(config, directory, { now = Date.now } = {
     },
     async retry(client) {
       const result = { saved: 0, pending: 0, blocked: 0, nextRetryAt: null, errors: [] };
+      let limited;
       for (const name of (await fs.readdir(directory)).filter((name) => /^[a-f0-9]{64}\.json$/.test(name))) {
         const file = path.join(directory, name);
         try {
@@ -812,7 +864,11 @@ export async function createFileOutbox(config, directory, { now = Date.now } = {
                 entry.contentHash !== await hash(stable({ operation: entry.operation, ...entry.args }))) {
               throw Error("보관된 재저장 요청이 손상됐어요.");
             }
-            if (Date.parse(entry.retryAt) <= now()) {
+            if (Date.parse(entry.retryAt) <= now() && limited) {
+              // Do not send every pending write into the same rate limit.
+              entry.retryAt = limited;
+              await write(file, entry);
+            } else if (Date.parse(entry.retryAt) <= now()) {
               try {
                 const response = await client[entry.operation](entry.args);
                 if (response.serverVerified !== true || !response.task?.id) throw Object.assign(Error("저장 결과를 확인하지 못했어요."), { code: "UNAVAILABLE" });
@@ -823,6 +879,8 @@ export async function createFileOutbox(config, directory, { now = Date.now } = {
               } catch (error) {
                 entry.attempts++;
                 entry.lastError = error.code || error.name;
+                if (["RESOURCE_EXHAUSTED", "AUTH_RATE_LIMITED"].includes(error.code) &&
+                    Date.parse(error.retryAt) > now()) limited = error.retryAt;
                 if (!retryable(error)) entry.state = "blocked";
                 else entry.retryAt = error.retryAt || new Date(now() + Math.min(60 * 60 * 1000, 60000 * 2 ** Math.min(entry.attempts, 6))).toISOString();
                 await write(file, entry);
@@ -851,35 +909,43 @@ async function cli() {
     process.env.DAYNOTE_AI_CONFIG ||
     path.join(os.homedir(), ".config/daynote/credentials.json");
   const config = JSON.parse(await fs.readFile(configFile, "utf8"));
+  const currentConnection = async () => {
+    const raw = await fs.readFile(configFile, "utf8");
+    const current = JSON.parse(raw);
+    if (!["version", "projectId", "apiKey", "ownerUid", "agentUid", "emulator"].every(k => current[k] === config[k]) ||
+        typeof current.refreshToken !== "string" || !current.refreshToken)
+      throw new DaynoteError("다른 AI 연결 파일로 바뀌었어요. 연결을 확인해 주세요.", 409, "CONNECTION_CHANGED");
+    return { current, raw };
+  };
   const client = new DaynoteClient(config, {
-    onRefresh: async (next) => {
-      // Serialize cooperating clients and never overwrite a changed credential file.
-      const lockPath = configFile + ".lock",
-        temporary = configFile + "." + crypto.randomUUID() + ".tmp";
+    // A long-running MCP session may share this file with CLI and recovery.
+    beforeRefresh: async () => (await currentConnection()).current.refreshToken,
+    onRefresh: async (next, previousToken) => {
+      const lockPath = configFile + ".lock";
+      const temporary = configFile + "." + crypto.randomUUID() + ".tmp";
       let lock;
       try {
-        lock = await fs.open(lockPath, "wx", 0o600);
-        const previous = await fs.readFile(configFile, "utf8"),
-          current = JSON.parse(previous);
-        if (
-          current.refreshToken !== config.refreshToken ||
-          current.agentUid !== config.agentUid ||
-          current.ownerUid !== config.ownerUid
-        )
-          throw new Error("연결 파일이 다른 작업에서 바뀌었어요.");
-        await fs.writeFile(
-          temporary,
-          JSON.stringify(
-            { ...current, refreshToken: next.refreshToken },
-            null,
-            2,
-          ) + "\n",
-          { mode: 0o600, flag: "wx" },
-        );
-        if ((await fs.readFile(configFile, "utf8")) !== previous)
-          throw new Error("연결 파일이 다른 작업에서 바뀌었어요.");
+        // Hold the lock only for local I/O. Never delete a peer's lock.
+        for (let attempt = 0; !lock; attempt++) {
+          try { lock = await fs.open(lockPath, "wx", 0o600); }
+          catch (error) {
+            if (error.code !== "EEXIST") throw error;
+            if (attempt >= 30)
+              throw new DaynoteError("연결 파일을 사용 중이에요. 잠시 후 재시도해 주세요.", 503, "UNAVAILABLE");
+            await new Promise(resolve => setTimeout(resolve, 20 + Math.random() * 80));
+          }
+        }
+        const { current, raw } = await currentConnection();
+        if (current.refreshToken !== previousToken) {
+          // A peer already rotated the same principal. Keep its result.
+          next.refreshToken = current.refreshToken;
+          return;
+        }
+        await fs.writeFile(temporary, JSON.stringify({ ...current, refreshToken: next.refreshToken }, null, 2) + "\n",
+          { mode: 0o600, flag: "wx" });
+        if ((await currentConnection()).raw !== raw)
+          throw new DaynoteError("연결 파일이 변경됐어요. 재시도해 주세요.", 503, "UNAVAILABLE");
         await fs.rename(temporary, configFile);
-        Object.assign(config, next);
       } finally {
         await fs.unlink(temporary).catch(() => {});
         if (lock) {

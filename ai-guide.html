@@ -9,7 +9,9 @@
 <h3>셸 실행이 가능한 AI</h3><p>Node.js 22 이상이 필요합니다. 연결 파일을 <code>~/.config/daynote/credentials.json</code>에 두거나 <code>DAYNOTE_AI_CONFIG</code> 환경변수로 경로를 지정하세요.</p><pre>node daynote-ai.mjs call &lt; request.json
 
 request.json 예시:
-{"operation":"listTasks","query":"보드 시험"}</pre>
+{"operation":"listTasks","exactTitle":"보드 시험 설계"}</pre>
+<p>새 글은 캘린더 ID만 확인한 뒤 <code>createTask</code>로 저장하세요. 기존 글은 ID로 <code>getTask</code>를 호출하거나 제목 전체, 날짜, 미완료 조건으로 좁혀 찾으세요. 부분 검색은 전체 일정을 읽을 수 있어요.</p>
+<p>인증 요청이 몰리거나 사용 한도에 도달하면 <code>retryAt</code>까지 기다리세요. <code>queued=true</code>는 기기에 보관한 상태예요. 같은 요청 ID를 유지하고 저장 결과를 확인하세요. 연결이 만료되기 전 30일 동안 소유자가 설정의 AI 연결에서 기간을 연장할 수 있어요.</p>
 <h3>MCP를 지원하는 AI</h3><p>MCP는 AI 도구에 외부 기능을 연결하는 방식입니다. 아래 예시의 두 경로를 실제 파일 위치로 바꾸어 AI 앱의 MCP 설정에 넣으세요.</p><pre>{
   "mcpServers": {
     "daynote": {
